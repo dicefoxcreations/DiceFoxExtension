@@ -34,7 +34,7 @@
   async function status(){await discover();return endpoints.length?'connected':outdated?'outdated':'closed';}
   async function worlds(){
     if(!endpoints.length)await discover();
-    if(!endpoints.length)throw Error(outdated?'Update AnotherWorldbuilder to 0.2.9 or later.':'Open AnotherWorldbuilder and enable Options → Browser.');
+    if(!endpoints.length)throw Error(outdated?'Update AnotherWorldbuilder to its latest version.':'Open AnotherWorldbuilder and turn on Options → External access → Allow the browser extension.');
     const results=await Promise.allSettled(endpoints.map(async endpoint=>({endpoint,worlds:await call(endpoint,'/worlds')})));
     const available=[];routes=new Map();let firstError=null;
     for(const result of results){

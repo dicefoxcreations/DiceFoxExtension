@@ -1,4 +1,4 @@
-/* Offscreen catalog parser and capture-session keeper.
+/* Offscreen page reader and capture-session keeper.
 
    Content is sent only to AnotherWorldbuilder. This document performs DOM
    parsing and holds a port open to the worker. A service
@@ -23,7 +23,7 @@
         if (typeof msg?.reqId !== "number") return;
         (async () => {
           let result;
-          try { result = msg.type==='AW_LIVE_CANCEL'?(AWLive.cancel(),{ok:true}):/^CATALOG_(MEMBERSHIP|PREVIEW|ROWS)$/.test(msg.type)?await LWLCatalogCapture.capture(msg):await enqueue(() => handle(msg)); }
+          try { result = msg.type==='AW_LIVE_CANCEL'?(AWLive.cancel(),{ok:true}):await enqueue(() => handle(msg)); }
           catch (e) { result = { ok: false, error: String(e.message || e) }; }
           try { port?.postMessage({ reqId: msg.reqId, result }); } catch { /* worker gone */ }
         })();
@@ -48,18 +48,8 @@
     if(live)return (await AWLive[live](msg))||{ok:true};
     const pages={AW_PAGE_READ:'read',AW_PAGE_KEPT:'kept',AW_PAGE_KEEP:'keep',AW_PAGES_COUNT:'count',AW_PAGES_FORGET:'forget'}[msg.type];
     if(pages)return await AWPages[pages](msg);
-    // Payloads left by older versions may be discarded explicitly, never
-    // replayed into the former Reader or export folder.
-    if (msg.type === "FS_DROP_WRITES") {
-      await LWLIdb.deleteWrites(msg.ids);
-      return { ok:true };
-    }
-    if (String(msg.type).startsWith("FS_")) {
-      return { ok:false, error:"File output is retired. Send content to AnotherWorldbuilder." };
-    }
     return { ok:false, error:`Unknown offscreen request: ${msg.type}` };
   }
 
   connect();
-  // Starting this document never writes a file or replays a legacy queue.
 })();

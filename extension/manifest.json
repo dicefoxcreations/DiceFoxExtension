@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "__MSG_extName__",
-  "version": "0.4.53",
+  "version": "0.5.0",
   "description": "__MSG_extDescription__",
   "minimum_chrome_version": "130",
   "background": {
@@ -11,15 +11,10 @@
     "storage",
     "tabs",
     "scripting",
-    "pageCapture",
     "offscreen",
     "alarms",
     "unlimitedStorage",
     "sidePanel"
-  ],
-  "optional_host_permissions": [
-    "http://*/*",
-    "https://*/*"
   ],
   "action": {
     "default_title": "__MSG_actionTitle__",

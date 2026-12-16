@@ -1,4 +1,4 @@
-/* Provider contracts live here; transport, storage and the Reader remain shared. */
+/* Provider contracts live here; transport and storage remain shared. */
 (() => {
   'use strict';
   const adapters=new Map();
@@ -43,7 +43,7 @@
     if(previous&&previous.origin!==adapter.origin)throw Error('Cannot migrate a different website');
     const next=copy(template),ids=new Map();
     next.id=previous?.id||next.id;
-    // The profile name is also the output folder. Keep it stable on migration.
+    // Keep the profile name stable on migration.
     next.name=previous?.name||next.name;
     for(const source of next.sources){
       const matches=(previous?.sources||[]).filter(s=>adapter.classify(s.startUrl)===source.providerSource);

@@ -34,7 +34,7 @@ async function connect(){
   const status=await DiceFoxAW.status();
   if(status!=='connected'){
    world='';valid=false;$('world').textContent='';buttons();
-   $('connection').textContent=status==='outdated'?'Update AnotherWorldbuilder to 0.2.4 or later.':'Open AnotherWorldbuilder and enable Options → Browser.';return;
+   $('connection').textContent=status==='outdated'?'Update AnotherWorldbuilder to its latest version.':'Open AnotherWorldbuilder and turn on Options → External access → Allow the browser extension.';return;
   }
   const available=await DiceFoxAW.worlds(),signature=list=>JSON.stringify(list.map(w=>[w.key,w.name,w.members]));
   if(signature(worlds)===signature(available)&&$('world').options.length>0){if(!valid&&world)await check();return;}

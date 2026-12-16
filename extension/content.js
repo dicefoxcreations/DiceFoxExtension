@@ -8,6 +8,11 @@
   /* The page being read: the tab's own, or one fetched and parsed without a tab. */
   let reading=null;
   const pageDoc=()=>reading?.doc||document;
+  // Copies are made in a document without a window: their pictures do not load
+  // and the page's inline handlers never run while they are cleaned.
+  let inertDoc=null;
+  const inert=()=>inertDoc||(inertDoc=document.implementation.createHTMLDocument(''));
+  const detached=node=>inert().importNode(node,true);
   const pageHref=()=>reading?.url||location.href;
   function pageTitle(root,source){
     let heading=selectorFirst(source?.detailTitleSelector)||root?.querySelector('h1');
@@ -15,7 +20,7 @@
       // Some documents place their title above the article region. Read that
       // heading from a cleaned page outline, so a global brand heading cannot
       // displace the document's title.
-      const outline=pageDoc().body.cloneNode(true);
+      const outline=detached(pageDoc().body);
       for(const selector of [...(source?.excludeSelectors||[]),...(source?.detailExcludeSelectors||[])])try{outline.querySelectorAll(selector).forEach(el=>el.remove());}catch{}
       LWLPresentation.clean(outline);
       heading=outline.querySelector('h1');
@@ -197,47 +202,6 @@
     }
     if(touched) await waitForDomQuiet(selectorFirst("main,article,[role=main]")||document.body,220,2200);
   }
-  const PAGINATION_SCAN_CONTENT_LIVE_KEY="lwl_detection_scan_content_live_v1";
-  async function persistDiscoverLive(ctx,stage,extra={}){
-    if(!ctx||!chrome?.storage?.local)return;
-    try{await chrome.storage.local.set({[PAGINATION_SCAN_CONTENT_LIVE_KEY]:{...ctx,stage,updatedAt:new Date().toISOString(),url:location.href,readyState:document.readyState,title:document.title,...extra}});}catch{}
-  }
-  function scanDebugFilterState(filters=[]) {
-    return (filters||[]).map(f=>{
-      const out={selector:f?.selector||null,type:f?.type||"click",exists:false};
-      if(!f?.selector)return out;
-      const el=selectorFirst(f.selector);out.exists=Boolean(el);if(!el)return out;
-      const type=f.type||"click";
-      if(type==="select"){
-        out.multiple=Boolean(el.multiple);
-        out.value=el.multiple?[...el.selectedOptions].map(o=>String(o.value)):String(el.value??"");
-        out.selectedLabels=[...el.selectedOptions].map(o=>String(o.textContent||o.label||o.value||"").replace(/\s+/g," ").trim()).filter(Boolean);
-      }else if(type==="checkbox"||type==="radio")out.checked=Boolean(el.checked);
-      else if(type==="pressed")out.checked=String(el.getAttribute("aria-pressed")).toLowerCase()==="true";
-      else if(type==="input")out.value="<redacted-user-input>";
-      return out;
-    });
-  }
-  function scanDebugPageStats(source){
-    const root=selectorFirst(source?.contentSelector)||document.body||document.documentElement||document;
-    let elementCount=0,anchorCount=0,scopeElementCount=0,scopeAnchorCount=0;
-    try{elementCount=document.querySelectorAll('*').length;}catch{}
-    try{anchorCount=document.querySelectorAll('a[href]').length;}catch{}
-    try{scopeElementCount=root.querySelectorAll?.('*').length||0;}catch{}
-    try{scopeAnchorCount=root.querySelectorAll?.('a[href]').length||0;}catch{}
-    const mem=performance?.memory;
-    let bodyTextLength=0,scopeTextLength=0,resourceCount=0,firstHeading="";
-    try{bodyTextLength=String(document.body?.innerText||"").length;}catch{}
-    try{scopeTextLength=String(root?.innerText||root?.textContent||"").length;}catch{}
-    try{resourceCount=performance.getEntriesByType?.("resource")?.length||0;}catch{}
-    try{firstHeading=text(selectorFirst("h1,h2",root)||selectorFirst("h1,h2"));}catch{}
-    return {
-      url:location.href,readyState:document.readyState,title:document.title,firstHeading,
-      elementCount,anchorCount,scopeElementCount,scopeAnchorCount,bodyTextLength,scopeTextLength,resourceCount,
-      visibilityState:document.visibilityState,
-      ...(mem?{memory:{usedJSHeapSize:Number(mem.usedJSHeapSize||0),totalJSHeapSize:Number(mem.totalJSHeapSize||0),jsHeapSizeLimit:Number(mem.jsHeapSizeLimit||0)}}:{})
-    };
-  }
   function linkRecord(a,source={}) {
     const url=abs(a.getAttribute("href"));
     const card=(source.itemContainerSelector?a.closest(source.itemContainerSelector):null)||a.closest('li,article,[class*="card" i],[class*="tile" i]')||a;
@@ -334,7 +298,7 @@
   }
   function cleanMarkdown(md){ return String(md||"").replace(/[ \t]+\n/g,"\n").replace(/\n{4,}/g,"\n\n\n").replace(/[ \t]{2,}/g," ").trim(); }
   function extractPage(source,root=selectorFirst(source.contentSelector) || pageDoc().body) {
-    const clone=root.cloneNode(true);
+    const clone=detached(root);
     for (const sel of [...(source.excludeSelectors||[]),...(source.detailExcludeSelectors||[])]) { try{clone.querySelectorAll(sel).forEach(n=>n.remove());}catch{} }
     LWLPresentation.clean(clone);
     const markdown=cleanMarkdown(nodeToMd(clone));
@@ -405,82 +369,6 @@
     return out;
   }
 
-  async function collectPageStyles(limitBytes = 12000000, keepPatterns = [], stateClasses = []) {
-    const warnings = [], pending = [], seen = new Set(); let size = 0, sheets = 0;
-    // Shared site bundles contain artwork and fonts for hundreds of other books.
-    // Retain selectors that can match this document, including interactive states
-    // and pseudo elements, instead of fetching those unrelated assets offline.
-    const selectorCache=new Map(),fontFamilies=new Set();
-    for(const el of document.querySelectorAll("*")) {
-      for(const family of getComputedStyle(el).fontFamily.split(","))fontFamilies.add(family.trim().replace(/^['"]|['"]$/g,"").toLowerCase());
-    }
-    const relevant=selector=>{
-      if(keepPatterns.some(pattern=>{try{return new RegExp(pattern).test(selector);}catch{return false;}}))return true;
-      if(selectorCache.has(selector))return selectorCache.get(selector);
-      let relaxed=selector.replace(/::[\w-]+(?:\([^)]*\))?/g,"").replace(/:(?:before|after|hover|active|focus-visible|focus-within|focus|visited|link|target|checked|disabled|enabled)(?![\w-])/g,"")
-        .replace(/:(?:nth-child|nth-last-child|nth-of-type|nth-last-of-type)\([^)]*\)/g,"").replace(/:(?:first-child|last-child|only-child|first-of-type|last-of-type|only-of-type)(?![\w-])/g,"")
-        .replace(/\[(?:aria-expanded|aria-selected|data-state|data-sort-by|data-sort-direction)[^\]]*\]/g,"").replace(/\.(?:is-|has-|_)?(?:opened|open|closed|active|expanded|collapsed|selected)(?:[_-][\w-]+)?(?![\w-])/g,"");
-      for(const name of stateClasses.filter(Boolean)){
-        const escaped=cssEscapeIdent(name).replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
-        relaxed=relaxed.replace(new RegExp('\\.'+escaped+'(?![\\w-])','g'),'');
-      }
-      let keep=true;try{keep=Boolean(document.querySelector(relaxed));}catch{}
-      selectorCache.set(selector,keep);return keep;
-    };
-    const prune=rules=>[...rules].map(rule=>{
-      if(rule.type===1 && !relevant(rule.selectorText))return "";
-      if(rule.type===5 && !fontFamilies.has(String(rule.style.getPropertyValue('font-family')||'').replace(/^['"]|['"]$/g,"").toLowerCase()))return "";
-      if(rule.cssRules && ![1,7,8].includes(rule.type))return rule.cssText.slice(0,rule.cssText.indexOf("{")+1)+prune(rule.cssRules)+"}";
-      return rule.cssText;
-    }).filter(Boolean).join("\n");
-    const pruneText=css=>{
-      if(typeof CSSStyleSheet === "undefined" || !CSSStyleSheet.prototype.replaceSync)return css;
-      // Constructed sheets omit @import; retain those explicitly for the builder.
-      const imports=[];css=css.replace(/@import\s+(?:url\([^;]+\)|['"][^'"]+['"])[^;]*;/gi,x=>{imports.push(x);return "";});
-      try{const parsed=new CSSStyleSheet();parsed.replaceSync(css);return imports.join("\n")+"\n"+prune(parsed.cssRules);}catch{return imports.join("\n")+"\n"+css;}
-    };
-    const absoluteCss = (css, base) => css.replace(/url\(\s*(['"]?)([^'"\)]+)\1\s*\)/gi, (all, q, raw) => {
-      const value = raw.trim();
-      if (/^(data:|#)/i.test(value)) return all;
-      try { return `url("${new URL(value, base).href.replace(/"/g, "%22")}")`; } catch { return all; }
-    }).replace(/@import\s+(['"])([^'"]+)\1/gi,(all,q,url)=>`@import "${new URL(url,base).href}"`);
-    async function readSheet(sheet) {
-      if (sheet.disabled || sheet.media?.mediaText === "print") return "";
-      let rules, css = "";
-      try { rules = [...sheet.cssRules]; } catch {}
-      if (rules) {
-        for (const rule of rules) {
-          if (rule.type === 3 && rule.styleSheet) {
-            const imported = await readSheet(rule.styleSheet);
-            const media = rule.media?.mediaText;
-            css += media ? `@media ${media}{${imported}}\n` : imported + "\n";
-          } else css += absoluteCss(prune([rule]), sheet.href || document.baseURI) + "\n";
-        }
-      } else if (sheet.href && !seen.has(sheet.href)) {
-        seen.add(sheet.href);
-        try {
-          const response = await fetch(sheet.href, {credentials: new URL(sheet.href).origin===location.origin ? "include" : "omit"});
-          if (!response.ok) throw new Error(`HTTP ${response.status}`);
-          css = absoluteCss(pruneText(await response.text()), sheet.href);
-        } catch {
-          const marker=`/*lwl-pending-stylesheet-${pending.length}*/`;
-          pending.push({url:sheet.href,marker});css=marker;
-        }
-      }
-      return css;
-    }
-    const parts = [];
-    for (const sheet of [...document.styleSheets, ...(document.adoptedStyleSheets || [])]) {
-      const css = await readSheet(sheet);
-      if (!css) continue;
-      if (size + css.length > limitBytes) { warnings.push(`Stylesheet budget exceeded: ${sheet.href || "inline"}`); continue; }
-      size += css.length; sheets++;
-      const media = sheet.media?.mediaText;
-      parts.push(media && media !== "all" ? `@media ${media}{${css}}` : css);
-    }
-    return {css: parts.join("\n"), sheets, bytes: size, warnings, pending};
-  }
-
   function presentationAttributes(element) {
     const out = {};
     for (const attr of element?.attributes || []) {
@@ -500,81 +388,6 @@
     if (unavailable || (cfg.requiredSelector && !selectorFirst(cfg.requiredSelector))) throw new Error("Unavailable content: required article missing or access notice visible");
     if (/^(just a moment|access denied|sign in|log in|page not found)/i.test(pageDoc().title.trim())) throw new Error("Unavailable content: sign-in, challenge or error page");
   }
-  /* Reads the design tokens of the page it is standing on: background, text and
-     accent colour, the fonts, the border tone. The reader is built entirely on
-     CSS variables, so feeding these in makes its whole interface - not just the
-     article - take on the look of the site the content came from. Nothing here
-     knows which site that is; another site yields its own tokens. */
-  function collectPageTheme() {
-    const style = el => (el ? getComputedStyle(el) : null);
-    const opaque = v => Boolean(v) && !/^(transparent|rgba\(0,\s*0,\s*0,\s*0\))$/.test(v);
-    const luminance = c => {
-      const m = String(c).match(/\d+(\.\d+)?/g);
-      if (!m || m.length < 3) return null;
-      const [r, g, b] = m.slice(0, 3).map(Number);
-      return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
-    };
-    const bodyStyle = style(document.body), htmlStyle = style(document.documentElement);
-    const bg = [bodyStyle?.backgroundColor, htmlStyle?.backgroundColor].find(opaque) || "#ffffff";
-    const ink = bodyStyle?.color || "#111111";
-
-    /* Surfaces and lines are whatever the page uses most often, which is more
-       reliable than guessing at a container selector. */
-    const tally = (values) => {
-      const counts = new Map();
-      for (const v of values) if (v) counts.set(v, (counts.get(v) || 0) + 1);
-      return [...counts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] || null;
-    };
-    const sample = [...document.querySelectorAll("div,section,article,aside,li,td")].slice(0, 600);
-    const surface = tally(sample.map(el => {
-      const c = style(el).backgroundColor;
-      return opaque(c) && c !== bg ? c : null;
-    })) || bg;
-    const line = tally(sample.map(el => {
-      const st = style(el);
-      return st.borderTopWidth !== "0px" && opaque(st.borderTopColor) ? st.borderTopColor : null;
-    }));
-
-    /* Accent detection is the one token with no dependable signal: measured on a
-       live page, the most visible link was white (it sits in a dark header), the
-       largest saturated area was a cyan promo, and the site's own
-       "primary" design token was a light grey. A wrong accent is worse than
-       none, so it is only reported when several interactive elements inside the
-       content agree on one clearly saturated colour; otherwise the reader keeps
-       its own and only background, text, borders and fonts are adopted. */
-    const scope = document.querySelector("main, [role='main'], article") || document.body;
-    const saturation = c => { const m = c && c.match(/\d+/g); if (!m) return 0;
-      const [r, g, b] = m.slice(0, 3).map(Number), mx = Math.max(r, g, b), mn = Math.min(r, g, b);
-      return mx ? (mx - mn) / mx : 0; };
-    const accentCounts = new Map();
-    for (const el of [...scope.querySelectorAll("a[href], button, .btn")].slice(0, 400)) {
-      if (!el.getClientRects().length) continue;
-      const c = style(el).color;
-      if (saturation(c) < 0.55) continue;
-      if (Math.abs((luminance(c) ?? 0) - (luminance(bg) ?? 1)) < 0.12) continue;
-      accentCounts.set(c, (accentCounts.get(c) || 0) + 1);
-    }
-    const accentPick = [...accentCounts.entries()].sort((a, b) => b[1] - a[1])[0];
-    const accent = accentPick && accentPick[1] >= 3 ? accentPick[0] : null;
-
-    const heading = document.querySelector("h1, h2");
-    const headingStyle = style(heading);
-    const lum = luminance(bg);
-
-    return {
-      bg,
-      surface,
-      ink,
-      line: line || null,
-      accent,
-      sans: bodyStyle?.fontFamily || null,
-      serif: headingStyle?.fontFamily || bodyStyle?.fontFamily || null,
-      headingWeight: headingStyle?.fontWeight || null,
-      radius: style(document.querySelector("button, .btn, input")) ?.borderTopLeftRadius || null,
-      dark: lum != null ? lum < 0.5 : false
-    };
-  }
-
   async function prepareOfflineCapture() {
     document.querySelectorAll("img[loading='lazy']").forEach(img=>{img.loading="eager";});
     document.querySelectorAll("iframe[loading='lazy']").forEach(x=>{x.loading="eager";});
@@ -646,38 +459,9 @@
     return entries;
   }
 
-
   function cssEscapeIdent(value) {
     if (globalThis.CSS?.escape) return CSS.escape(String(value));
     return String(value).replace(/[^a-zA-Z0-9_-]/g, ch=>`\\${ch}`);
-  }
-  function uniqueSelector(el) {
-    if (!el || el.nodeType!==1) return null;
-    if (el.id) {
-      const id=`#${cssEscapeIdent(el.id)}`;
-      try { if (document.querySelectorAll(id).length===1) return id; } catch {}
-    }
-    for (const attr of ["data-testid","data-test","name","aria-label"]) {
-      const v=el.getAttribute?.(attr);
-      if (!v || v.length>100) continue;
-      const sel=`${el.tagName.toLowerCase()}[${attr}="${String(v).replace(/\\/g,"\\\\").replace(/"/g,'\\"')}"]`;
-      try { if (document.querySelectorAll(sel).length===1) return sel; } catch {}
-    }
-    const parts=[]; let cur=el;
-    for(let depth=0;cur&&cur!==document.documentElement&&depth<5;depth++,cur=cur.parentElement){
-      let part=cur.tagName.toLowerCase();
-      const stable=[...cur.classList].filter(c=>c.length<50&&!/^(active|selected|open|focus|hover|css-|sc-|jsx-)/i.test(c)).slice(0,2);
-      if(stable.length) part += stable.map(c=>`.${cssEscapeIdent(c)}`).join("");
-      const parent=cur.parentElement;
-      if(parent){
-        const siblings=[...parent.children].filter(x=>x.tagName===cur.tagName);
-        if(siblings.length>1) part += `:nth-of-type(${siblings.indexOf(cur)+1})`;
-      }
-      parts.unshift(part);
-      const sel=parts.join(" > ");
-      try { if(document.querySelectorAll(sel).length===1) return sel; } catch {}
-    }
-    return parts.join(" > ") || null;
   }
   function queryIdentity(u){return [...u.searchParams.keys()].find(key=>/^(?:id|[a-z_]+id|item|entry|record)$/i.test(key)&&u.searchParams.get(key));}
   function pathTemplate(url) {
@@ -703,180 +487,6 @@
     if(!el?.getBoundingClientRect) return false;
     const r=el.getBoundingClientRect(), st=getComputedStyle(el);
     return r.width>0&&r.height>0&&st.display!=="none"&&st.visibility!=="hidden";
-  }
-  function labelForControl(el){
-    if(el.id){const lab=document.querySelector(`label[for="${cssEscapeIdent(el.id)}"]`);if(lab&&text(lab))return text(lab);}
-    const parent=el.closest("label"); if(parent&&text(parent)) return text(parent).slice(0,180);
-    const aria=el.getAttribute("aria-label")||el.getAttribute("title")||el.name||el.placeholder; if(aria)return String(aria).trim();
-    const prev=el.previousElementSibling; if(prev&&text(prev))return text(prev).slice(0,180);
-    return `${el.tagName.toLowerCase()} ${el.type||""}`.trim();
-  }
-  function detectControls(contentSelector="body"){
-    const root=selectorFirst(contentSelector)||document.body||document;
-    const controls=[], seen=new Set();
-    const normLabel=x=>String(x||"").replace(/\s+/g," ").trim().toLocaleLowerCase();
-    function filterishAncestor(el){
-      return el?.closest?.('form,[role="search"],[class*="filter" i],[id*="filter" i],[class*="sort" i],[id*="sort" i],[class*="toolbar" i],[id*="toolbar" i]')||null;
-    }
-    function nativeSelectRelevant(el){
-      if(visible(el))return true;
-      // Custom-select libraries commonly hide the real SELECT and render a separate
-      // text/combobox UI. A labelled SELECT inside an active filter/search region is
-      // still the safest, most generic source of values/options and can be replayed
-      // with normal input/change events.
-      const anc=filterishAncestor(el);
-      if(anc && visible(anc))return true;
-      const label=labelForControl(el);
-      return Boolean((el.id||el.name) && label && !/^select\s*$/i.test(label) && el.options?.length);
-    }
-    const add=(el,type,extra={})=>{
-      if(!el||el.disabled)return;
-      const allowHidden=Boolean(extra.allowHidden);
-      if(!allowHidden&&!visible(el))return;
-      const selector=uniqueSelector(el); if(!selector||seen.has(selector))return; seen.add(selector);
-      const label=labelForControl(el);
-      let value=null,checked=null;
-      if(type==="checkbox"||type==="radio")checked=Boolean(el.checked);
-      else if(type==="pressed")checked=String(el.getAttribute("aria-pressed")).toLowerCase()==="true";
-      else if(type==="aria-check")checked=String(el.getAttribute("aria-checked")).toLowerCase()==="true";
-      else if(type==="select")value=el.multiple?[...el.selectedOptions].map(o=>String(o.value)):String(el.value??"");
-      else if(type==="input"||type==="search")value=String(el.value??"");
-      const genericSearch=type==="search"||/search|suche/i.test(label);
-      const hasSelectValue=type==="select"&&(Array.isArray(value)?value.some(v=>String(v).length>0):Boolean(value));
-      const suggested=(type==="checkbox"||type==="radio"||type==="pressed"||type==="aria-check")?checked:(type==="select"?hasSelectValue:(!genericSearch&&type==="input"&&Boolean(value)));
-      controls.push({label,type,selector,name:el.getAttribute?.("name")||el.name||null,value,checked,suggested,stateText:extra.stateText||null,role:el.getAttribute?.("role")||null,ariaHaspopup:el.getAttribute?.("aria-haspopup")||null,multiple:type==="select"?Boolean(el.multiple):undefined,hidden:!visible(el),options:type==="select"?[...el.options].map(o=>({label:text(o),value:o.value,selected:o.selected,disabled:o.disabled})):undefined});
-    };
-    // Handle native selects first, including hidden source-of-truth selects behind
-    // custom widgets. This lets us suppress their generated search inputs later.
-    for(const el of root.querySelectorAll('select'))if(nativeSelectRelevant(el))add(el,"select",{allowHidden:true});
-    for(const el of root.querySelectorAll('input[type="checkbox"],input[type="radio"],input[type="text"],input[type="search"],input:not([type]),button[aria-pressed]')){
-      const type=el.tagName.toLowerCase()==="button"?"pressed":(el.type||"input").toLowerCase();
-      add(el,type);
-    }
-    // Modern web apps frequently render filters as ARIA widgets instead of native form controls.
-    for(const el of root.querySelectorAll('[role="combobox"],[role="checkbox"],[role="radio"],[role="switch"],button[aria-haspopup="listbox"],button[aria-haspopup="menu"]')){
-      const role=(el.getAttribute("role")||"").toLowerCase();
-      if(role==="checkbox"||role==="radio"||role==="switch") add(el,"aria-check",{stateText:text(el).slice(0,180)});
-      else add(el,"interactive",{stateText:text(el).slice(0,180)});
-    }
-    // Generic filter/toolbars sometimes expose only expanded/collapsed buttons.
-    for(const el of root.querySelectorAll('button[aria-expanded]')){
-      const anc=filterishAncestor(el);
-      if(anc) add(el,"interactive",{stateText:text(el).slice(0,180)});
-    }
-    // If a visible generated input has the same semantic label as a native select,
-    // prefer the native select because it contains the actual option/value model.
-    const selectLabels=new Set(controls.filter(c=>c.type==="select").map(c=>normLabel(c.label)).filter(Boolean));
-    return controls.filter(c=>!(c.type==="text"&&selectLabels.has(normLabel(c.label))));
-  }
-  function detectPagination(){
-    const candidates=[...document.querySelectorAll("a[href],button")].filter(visible);
-    const re=/^(next|next page|older|more|weiter|nächste|nächster|mehr|›|»|→)$/i;
-    const rel=document.querySelector('a[rel="next"]');
-    const el=(rel?.href?rel:null)||candidates.find(x=>re.test(text(x))&&(x.href||x.dataset?.href));
-    if(!el)return {detected:false};
-
-    // Prefer semantic/list containers over arbitrary pagination-* classes. A common
-    // pattern gives each LI a class such as "pagination-item"; using closest() with
-    // all selectors at once would then stop at the Next LI and miss its numeric siblings.
-    const semanticScope=el.closest('nav,[role="navigation"],ul,ol');
-    let classScope=el.closest('[class*="pagination" i],[class*="pager" i],[class*="paging" i]');
-    while(classScope && classScope!==document.body && classScope.querySelectorAll?.('a[href]').length<2){
-      classScope=classScope.parentElement?.closest?.('[class*="pagination" i],[class*="pager" i],[class*="paging" i]')||classScope.parentElement;
-    }
-    const scope=semanticScope||classScope||el.parentElement?.parentElement||document;
-    const nextUrl=abs(el.href||el.dataset?.href);
-
-    // Derive the page query parameter from the Next URL where possible. This lets us
-    // read page numbers even when the anchor text is hidden, abbreviated or non-numeric.
-    let pageParam=null;
-    try{
-      const nu=new URL(nextUrl,location.href), cu=new URL(location.href);
-      for(const [k,v] of nu.searchParams.entries()){
-        if(!/^\d+$/.test(v))continue;
-        if(/^(page|pagenum|page_num|page_number|pg|p)$/i.test(k) || cu.searchParams.get(k)!==v){pageParam=k;break;}
-      }
-    }catch{}
-    const pageNumberFrom=(node)=>{
-      const direct=Number(text(node));
-      if(Number.isInteger(direct)&&direct>0)return direct;
-      const aria=String(node.getAttribute?.('aria-label')||node.getAttribute?.('title')||'');
-      const labelled=aria.match(/(?:page|seite)\s*(\d+)/i); if(labelled)return Number(labelled[1]);
-      const href=node.href||node.dataset?.href;
-      if(href){
-        try{
-          const u=new URL(href,location.href);
-          if(pageParam){const n=Number(u.searchParams.get(pageParam));if(Number.isInteger(n)&&n>0)return n;}
-          for(const [k,v] of u.searchParams.entries())if(/^(page|pagenum|page_num|page_number|pg)$/i.test(k)&&/^\d+$/.test(v))return Number(v);
-        }catch{}
-      }
-      return null;
-    };
-    const numericPages=[...scope.querySelectorAll('a[href]')].map(pageNumberFrom).filter(n=>Number.isInteger(n)&&n>0);
-    const currentCandidates=[...scope.querySelectorAll('[aria-current="page"],.active,.selected')].map(pageNumberFrom).filter(n=>Number.isInteger(n)&&n>0);
-    const pageNumbers=[...new Set([...numericPages,...currentCandidates])].sort((a,b)=>a-b);
-    const lastPage=pageNumbers.length?Math.max(...pageNumbers):null;
-    return {detected:true,selector:uniqueSelector(el),nextUrl,label:text(el)||"next",lastPage,pageNumbers,pageParam};
-  }
-  function detectGlossaryCandidate(contentSelector){
-    const root=selectorFirst(contentSelector)||document.body||document;
-    const dts=[...root.querySelectorAll("dt")].filter(visible), dds=[...root.querySelectorAll("dd")].filter(visible);
-    if(dts.length>=3&&dds.length>=3){
-      return {
-        kind:"glossary",
-        label:"Glossary / definitions",
-        confidence:Math.min(.98,.62+Math.min(dts.length,50)/150),
-        itemCount:Math.min(dts.length,dds.length),
-        termSelector:"dt",
-        definitionSelector:"dd",
-        samples:dts.map(text),
-        scopeSelector:contentSelector,
-        rationale:`${Math.min(dts.length,dds.length)} visible definition-list term/definition pairs detected.`,
-        metrics:{glossaryMode:"definition-list",termCount:dts.length,definitionCount:dds.length}
-      };
-    }
-
-    // Many modern documentation/glossary pages use one heading per term instead of
-    // <dt>/<dd>. Detect this generically only when the page itself strongly signals a
-    // glossary/definitions page and there is substantial heading-based structure.
-    const hint=currentPageHint();
-    const headings=[...root.querySelectorAll("h2,h3,h4")].filter(visible).map(h=>({el:h,title:text(h)})).filter(x=>x.title&&x.title.length<=140);
-    if(hint==="glossary"&&headings.length>=8){
-      const norm=x=>String(x||"").toLocaleLowerCase().replace(/\s+/g," ").trim();
-      const headingGroups=new Map();
-      for(const x of headings){const k=norm(x.title);if(!headingGroups.has(k))headingGroups.set(k,[]);headingGroups.get(k).push(x.title);}
-      const headingNames=new Set(headingGroups.keys());
-      const duplicateHeadingGroups=[...headingGroups.values()].filter(xs=>xs.length>1).map(xs=>({title:xs[0],count:xs.length}));
-      const base=location.href.split("#")[0];
-      const samePageLinks=[...document.querySelectorAll("a[href]")].map(a=>{
-        const url=abs(a.getAttribute("href")); if(!url||url.split("#")[0]!==base)return null;
-        const title=preferredLinkTitle(a)||text(a); return title?{title,url,visible:visible(a)}:null;
-      }).filter(Boolean);
-      const samePageNames=new Set(samePageLinks.map(x=>norm(x.title)));
-      let overlap=0; for(const name of headingNames)if(samePageNames.has(name))overlap++;
-      const overlapRatio=headingNames.size?overlap/headingNames.size:0;
-      const confidence=Math.min(.98,.82+Math.min(.10,headings.length/1000)+Math.min(.06,overlapRatio*.12));
-      return {
-        kind:"glossary",
-        label:"Glossary / heading definitions",
-        confidence,
-        itemCount:headings.length,
-        usableItemCount:headings.length,
-        uniqueTargetCount:1,
-        duplicateEntryCount:0,
-        duplicateUrlGroups:[],
-        duplicateTitleGroups:[],
-        termSelector:null,
-        definitionSelector:null,
-        samples:headings.map(x=>x.title),
-        targets:[],
-        detectedTargets:[],
-        scopeSelector:contentSelector,
-        rationale:`Glossary-like page with ${headings.length} visible term-sized headings and ${samePageLinks.length} same-page navigation link(s); definitions can be extracted from content following each heading.`,
-        metrics:{glossaryMode:"heading",headingCount:headings.length,uniqueHeadingCount:headingNames.size,duplicateHeadingCount:headings.length-headingNames.size,duplicateHeadingGroups,samePageLinkCount:samePageLinks.length,headingNavigationOverlap:overlap,headingNavigationOverlapRatio:overlapRatio}
-      };
-    }
-    return null;
   }
   function currentPageHint(){
     const hay=`${document.title.split(/\s(?:[|–—]|-)\s/)[0]} ${location.pathname}`.toLowerCase();
@@ -950,35 +560,6 @@
       if(candidates.length){containerSelector=candidates[0].selector;structuralContainerCount=candidates[0].count;}
     }
     return {expanded,repeatRatio,dominantStructuralKey:dom.value,structuralSiblingCount,structuralOutlierCount,containerSelector,structuralContainerCount};
-  }
-  function debugAnchorInventory(contentSelector="body"){
-    const contentRoot=selectorFirst(contentSelector)||document.body||document;
-    return [...document.querySelectorAll("a[href]")].map(a=>{
-      const url=abs(a.getAttribute("href"));
-      const region=a.closest("header")?"header":a.closest("footer")?"footer":a.closest('nav,[role="navigation"]')?"navigation":contentRoot.contains(a)?"content":"document";
-      return {
-        title:text(a),
-        url:url?redactDebugUrl(url):null,
-        visible:visible(a),
-        sameOrigin:url?sameOrigin(url,location.origin):false,
-        region,
-        structuralKey:structuralKey(a,contentRoot)||null,
-        elementSelector:simpleElementSelector(a),
-        parentSelector:simpleElementSelector(a.parentElement)
-      };
-    });
-  }
-  function debugLinkFamilyInventory(contentSelector="body"){
-    const contentRoot=selectorFirst(contentSelector)||document.body||document;
-    const anchors=[...contentRoot.querySelectorAll("a[href]")];
-    const groups=new Map();
-    for(const a of anchors){
-      const url=abs(a.getAttribute("href"));if(!url)continue;
-      const key=pathFamilyKey(url)||"<no-family>";
-      if(!groups.has(key))groups.set(key,[]);
-      groups.get(key).push({title:text(a),url:redactDebugUrl(url),visible:visible(a),sameOrigin:sameOrigin(url,location.origin),structuralKey:structuralKey(a,contentRoot)||null});
-    }
-    return [...groups].map(([key,items])=>({key,count:items.length,items})).sort((a,b)=>b.count-a.count);
   }
   function detectLinkFamilies(contentSelector="body"){
     const origin=location.origin, contentRoot=selectorFirst(contentSelector)||document.body||document;
@@ -1075,18 +656,6 @@
     candidates.sort((a,b)=>b.confidence-a.confidence||b.itemCount-a.itemCount);
     return candidates;
   }
-  function detectNavigationCandidates(contentSelector="body"){
-    const blocks=[],root=selectorFirst(contentSelector)||document.body||document;
-    for(const el of root.querySelectorAll("nav,aside,[role='navigation'],[class*='toc' i],[id*='toc' i],[class*='sidebar' i]")){
-      if(!visible(el)||el.closest('header,footer'))continue;
-      const links=uniqBy([...el.querySelectorAll("a[href]")].map(linkRecord).filter(x=>x&&sameOrigin(x.url,location.origin)&&x.url.split("#")[0]!==location.href.split("#")[0]),x=>x.url);
-      if(links.length<3)continue;
-      const selector=uniqueSelector(el); if(!selector)continue;
-      const tocHint=/toc|table.?of.?contents|contents|sidebar|index|navigation/i.test(`${selector} ${el.getAttribute('aria-label')||''}`);
-      blocks.push({kind:"section",label:`Navigation: ${text(el).slice(0,60)||selector}`,confidence:Math.min(.94,.48+links.length/140+(tocHint?.18:0)),itemCount:links.length,navigationSelector:`${selector} a[href]`,scopeSelector:contentSelector,samples:links,targets:links,detectedTargets:links.map(x=>({...x,sameOrigin:true})),rationale:`Navigation block with ${links.length} internal links inside ${contentSelector}.`});
-    }
-    return blocks.sort((a,b)=>b.confidence-a.confidence||b.itemCount-a.itemCount);
-  }
   function detectContentSelector(){
     const choices=["main","article","[role='main']","#main","#content","#main-content",".main-content"];
     for(const sel of choices){const el=document.querySelector(sel);if(el&&visible(el)&&text(el).length>200)return sel;}
@@ -1123,23 +692,6 @@
       if(/^[a-z][a-z0-9-]{2,28}$/i.test(c)&&!GENERIC_META_SKIP.test(c))return c.toLowerCase();
     }
     return null;
-  }
-  /* Reads short, classed values out of one list row. Deliberately shallow and
-     capped: this feeds a facet builder that can throw away what is useless, so
-     over-collecting costs nothing while missing a field costs a filter. */
-  function genericCardMeta(box,item){
-    const out={},title=String(item?.title||"").trim().toLowerCase();
-    let seen=0;
-    for(const el of box.querySelectorAll("[class]")){
-      if(seen>=12)break;
-      if(el.querySelector("[class]"))continue;            // only leaves carry values
-      const key=genericMetaKey(el); if(!key||out[key])continue;
-      const value=metaValue(compactCatalogText(el));
-      if(!value||value.length>60)continue;
-      if(value.toLowerCase()===title)continue;            // that is the entry name, not a field
-      out[key]=value; seen++;
-    }
-    return out;
   }
   function catalogIdentityUrl(raw){
     try{const u=new URL(raw,location.href);u.hash="";return u.href;}catch{return String(raw||"");}
@@ -1187,320 +739,6 @@
     }
     return best;
   }
-  function safeCatalogHtml(el){
-    if(!el)return"";
-    const clone=el.cloneNode(true);
-    clone.querySelectorAll('script,style,noscript,template,iframe,object,embed,canvas,svg,picture,video,audio,source').forEach(x=>x.remove());
-    for(const img of [...clone.querySelectorAll('img')]){const alt=String(img.getAttribute('alt')||'').trim();if(alt){const span=document.createElement('span');span.textContent=alt;img.replaceWith(span);}else img.remove();}
-    clone.querySelectorAll('form,input,select,textarea').forEach(x=>x.remove());
-    for(const b of [...clone.querySelectorAll('button,[role="button"]')]){const span=document.createElement('span');span.textContent=compactCatalogText(b);b.replaceWith(span);}
-    for(const a of clone.querySelectorAll('a[href]')){a.removeAttribute('href');a.removeAttribute('target');a.removeAttribute('rel');}
-    for(const el2 of clone.querySelectorAll('*')){
-      for(const attr of [...el2.attributes]){
-        const n=attr.name.toLowerCase();
-        if(n.startsWith('on')||n==='style'||n==='srcdoc'||n==='integrity'||n==='nonce')el2.removeAttribute(attr.name);
-      }
-    }
-    return String(clone.innerHTML||"").slice(0,24000);
-  }
-  function catalogTokens(el){
-    const out=new Set();
-    const push=v=>{v=String(v||"").replace(/\s+/g," ").trim();if(v&&v.length<=120)out.add(v);};
-    if(!el)return[];
-    for(const n of el.querySelectorAll('th,td,dt,dd,small,strong,b,[aria-label],[title],[class]')){
-      push(n.getAttribute?.('aria-label'));push(n.getAttribute?.('title'));
-      const t=compactCatalogText(n); if(t&&t.split(/\s+/).length<=12)push(t);
-      for(const attr of [...(n.attributes||[])])if(attr.name.startsWith('data-')&&attr.value.length<=120)push(attr.value);
-      if(out.size>=160)break;
-    }
-    return [...out];
-  }
-  function catalogFilterDefinitions(contentSelector){
-    return detectControls(contentSelector).filter(c=>['select','checkbox','radio','pressed'].includes(c.type)).map(c=>({
-      label:c.label||c.selector||'Filter',type:c.type,selector:c.selector||null,name:c.name||null,multiple:Boolean(c.multiple),
-      options:c.type==='select'?(c.options||[]).map(o=>({label:String(o.label||o.value||''),value:String(o.value??''),selected:Boolean(o.selected),disabled:Boolean(o.disabled)})):[],
-      checked:['checkbox','radio','pressed'].includes(c.type)?Boolean(c.checked):undefined
-    }));
-  }
-  async function expandCatalogCards(source,items){
-    if(source?.expandCards===false)return 0;
-    const wanted=new Set((items||[]).map(x=>catalogIdentityUrl(x.url)));
-    const containers=new Set();
-    const root=selectorFirst(source?.contentSelector)||document.body||document;
-    for(const a of root.querySelectorAll('a[href]')){
-      const u=catalogIdentityUrl(abs(a.getAttribute('href')));if(!wanted.has(u))continue;
-      const box=catalogContainerForAnchor(a,source);if(box)containers.add(box);
-    }
-    let clicked=0;
-    const cap=Number(source?.expandLimit)>0?Number(source.expandLimit):120;
-    for(const box of [...containers].slice(0,cap)){
-      if(source?.expandSelector){
-        const own=box.matches?.(source.expandSelector)?box:box.querySelector(source.expandSelector);
-        if(own&&visible(own)){ try{own.click();clicked++;await sleep(25);}catch{} continue; }
-      }
-      let controls=[...box.querySelectorAll('button[aria-expanded="false"],[role="button"][aria-expanded="false"]')].filter(visible);
-      if(!controls.length){
-        controls=[...box.querySelectorAll('button,[role="button"]')].filter(x=>visible(x)&&/(details?|more|expand|show|open|anzeigen|mehr|aufklapp)/i.test(`${compactCatalogText(x)} ${x.getAttribute?.('aria-label')||''} ${x.className||''}`));
-      }
-      const ctl=controls.find(x=>!x.closest('form,[role="search"],[class*="filter" i],nav,[role="navigation"]'));
-      if(!ctl)continue;
-      try{ctl.click();clicked++;await sleep(25);}catch{}
-    }
-    if(clicked)await waitForDomQuiet(root,180,1800);
-    return clicked;
-  }
-  function catalogSnapshotItems(source,items){
-    const root=selectorFirst(source?.contentSelector)||document.body||document;
-    const anchors=[...root.querySelectorAll('a[href]')];
-    const byUrl=new Map();
-    for(const a of anchors){
-      const raw=abs(a.getAttribute('href'));if(!raw)continue;
-      const u=catalogIdentityUrl(raw);if(!byUrl.has(u))byUrl.set(u,[]);byUrl.get(u).push(a);
-    }
-    const out=[];
-    for(let item of items||[]){
-      const u=catalogIdentityUrl(item.url);
-      let matches=byUrl.get(u)||[];
-      if(source.catalogView?.rowSelector)matches=matches.filter(a=>a.closest(source.catalogView.rowSelector)&&(!source.catalogView.expandedRowSelector||!a.closest(source.catalogView.expandedRowSelector)));
-      if(source.itemLinkSelector){try{const titles=matches.filter(a=>a.matches(source.itemLinkSelector));if(titles.length)matches=titles;}catch{}}
-      let best=null,bestLen=-1;
-      for(const a of matches){const box=catalogContainerForAnchor(a,source);const len=compactCatalogText(box).length;if(box&&len>bestLen){best=box;bestLen=len;}}
-      const summary=compactCatalogText(best);
-      if(/^(?:view\s+)?details(?:\s+page)?$|^read more$|^mehr erfahren$/i.test(item.title||'')){
-        const heading=best?.querySelector('h1,h2,h3,h4,[class*="title" i],[class*="name" i],[class*="header" i]');
-        const title=compactCatalogText(heading);if(title&&title.length<=180)item={...item,title};
-      }
-      const cardMeta=cardMetaOf(best,source?.cardMetaFields);
-      /* No configured cardMetaFields means no filters at all in the reader, and
-         that is the common case for a profile the detector built. Harvest the
-         row generically instead: every classed descendant that holds a short
-         piece of text becomes a candidate field, keyed by its class. The page
-         determines the field names. The reader's facet builder discards anything
-         useless - a key needs between 2 and 60 distinct values to become a
-         filter, so constants and free text drop out by themselves. */
-      if(!Object.keys(cardMeta).length&&best) Object.assign(cardMeta,genericCardMeta(best,item));
-      const columns=best?.tagName==='TR'?[...best.querySelectorAll(':scope > th,:scope > td')].map(compactCatalogText).filter(Boolean):[];
-      let rowHtml=null,panelHtml=null,rowGroup=0;
-      if(source.catalogView && best){
-        const row=best.cloneNode(true),view=source.catalogView;
-        const stateNode=view.rowStateSelector?row.querySelector(view.rowStateSelector):row;
-        if(view.rowExpandedClass)stateNode?.classList.remove(view.rowExpandedClass);
-        if(view.expandedRowSelector)row.querySelectorAll(view.expandedRowSelector).forEach(el=>el.remove());
-        if(view.rowToggleSelector)for(const indicator of row.querySelectorAll(view.rowToggleSelector)){
-          if(view.indicatorOpenClass)indicator.classList.remove(view.indicatorOpenClass);
-          if(view.indicatorClosedClass)indicator.classList.add(view.indicatorClosedClass);
-        }
-        rowHtml=sanitizeArticle(row,{...source,captureMode:'page'},{fragment:true}).html;
-        const panel=view.panelPlacement==='inside'?best.querySelector(view.expandedRowSelector):best.nextElementSibling;
-        if(view.expandedRowSelector && panel?.matches(view.expandedRowSelector))panelHtml=sanitizeArticle(panel,{...source,captureMode:'page'},{fragment:true}).html;
-        if(view.listSelector)rowGroup=Math.max(0,[...document.querySelectorAll(view.listSelector)].indexOf(best.closest(view.listSelector)));
-      }
-      out.push({...item,url:u,summaryText:summary.slice(0,8000),cardHtml:safeCatalogHtml(best),rowHtml,panelHtml,rowGroup,columns,tokens:catalogTokens(best),meta:cardMeta});
-    }
-    return out;
-  }
-  async function extractCatalogPage(source){
-    await applyFilters(source.filters);
-    if(!source.catalogView && !source.probeFilter){
-      const inferred=inferCatalogView(source);
-      if(inferred)source={...source,catalogView:inferred.catalogView,pageSelector:source.pageSelector||inferred.pageSelector};
-    }
-    const auto=source.discoveryMode==='auto';
-    let items=auto?autoDiscoverItems(source):discoverLinks(source,'items');
-    const itemsLimited=items.length>(source.maxItems||5000);
-    items=items.slice(0,source.maxItems||5000);
-    let catalog=null;
-    if(source.captureCatalogLayout && source.catalogView){
-      await prepareOfflineCapture();
-      const mount=catalogListMount(source);
-      const listSelector=source.catalogView.listSelector || (mount?uniqueSelector(mount.parent):null);
-      if(listSelector&&document.querySelector(listSelector))catalog={version:1,url:location.href,html:sanitizeArticle(document.body,{...source,captureMode:'page'},{catalogControls:source.catalogView.controlsSelector}).html,
-        presentation:pagePresentation({...source,captureMode:'page'}),config:{...source.catalogView,listSelector},groupCount:document.querySelectorAll(listSelector).length,pageSize:Math.max(1,items.length)};
-    }
-    const expandedCount=await expandCatalogCards(source,items);
-    if(source.catalogView?.expandedRowSelector && expandedCount){
-      const deadline=Date.now()+2500;
-      while(Date.now()<deadline && document.querySelectorAll(source.catalogView.expandedRowSelector).length<expandedCount)await sleep(100);
-      await waitForDomQuiet(selectorFirst(source.contentSelector)||document.body,220,2200);
-    }
-    // Expanded descriptions contain citations to other entries. They enrich the
-    // original rows but must not change this page's catalog membership.
-    const snapshots=catalogSnapshotItems(source,items);
-    let pageNumber=1;try{pageNumber=Number(new URL(location.href).searchParams.get(source?.pagination?.pageParam||'page')||1)||1;}catch{}
-    const pagination=detectPagination();
-    if(catalog)catalog.styles=await collectCatalogStyles(source.catalogView);
-    return {ok:true,items:snapshots,itemsLimited,catalog,nextUrl:autoNextLink(source.pagination),title:document.title,url:location.href,pageNumber,expandedCount,filterDefinitions:catalogFilterDefinitions(source.catalogView?.controlsSelector||source.contentSelector),filterState:scanDebugFilterState(source.probeFilter?[source.probeFilter]:[]),pagination};
-  }
-
-  function collectCatalogStyles(view={}){
-    return collectPageStyles(12000000,view.styleKeepPatterns||[],[
-      ...(view.filterBindings||[]).map(b=>b.selectedClass),view.rowExpandedClass,
-      ...(view.cycleControls||[]).flatMap(c=>Object.values(c.classes||{})),
-      view.indicatorOpenClass,view.indicatorClosedClass,view.advancedOpenClass,
-      view.advancedHiddenClass,view.groupClosedClass,view.groupHeaderClosedClass
-    ]);
-  }
-
-  function catalogListMount(source){
-    const root=selectorFirst(source?.contentSelector)||document.body||document;
-    const items=source?.discoveryMode==='auto'?autoDiscoverItems(source):discoverLinks(source,'items');
-    const groups=new Map(),anchors=[...root.querySelectorAll('a[href]')];
-    for(const item of items.slice(0,50)){
-      const u=catalogIdentityUrl(item.url);
-      for(const a of anchors.filter(x=>catalogIdentityUrl(abs(x.getAttribute('href')))===u)){
-      const box=catalogContainerForAnchor(a,source);const parent=box?.parentElement;
-      if(!box||!parent)continue;
-      // Navigation may repeat the same links before the actual cards. A row
-      // must describe one catalog identity, not a whole header of item links.
-      const targets=new Set([...box.querySelectorAll('a[href]')].map(x=>catalogIdentityUrl(abs(x.getAttribute('href')))).filter(url=>source.itemUrlPatterns?.length?matches(url,source.itemUrlPatterns):items.some(item=>catalogIdentityUrl(item.url)===url)));
-      if(targets.size!==1)continue;
-      const g=groups.get(parent)||{parent,boxes:[]};if(!g.boxes.includes(box))g.boxes.push(box);groups.set(parent,g);
-      }
-    }
-    const best=[...groups.values()].sort((a,b)=>b.boxes.length-a.boxes.length)[0];
-    if(!best||best.boxes.length<2)return null;
-    const classes=[...best.parent.classList];
-    const row=best.boxes[0],rowClasses=[...row.classList].filter(c=>best.boxes.every(box=>box.classList.contains(c)));
-    const known=new Set(items.map(item=>catalogIdentityUrl(item.url)));
-    const mounts=classes.length?[...root.querySelectorAll(best.parent.tagName.toLowerCase()+classes.map(c=>'.'+cssEscapeIdent(c)).join(''))].map(parent=>({parent,boxes:[...parent.children].filter(box=>box.tagName===row.tagName&&rowClasses.every(c=>box.classList.contains(c))&&[...box.querySelectorAll('a[href]')].some(a=>known.has(catalogIdentityUrl(abs(a.getAttribute('href'))))))})).filter(g=>g.boxes.length):[best];
-    return {...best,mounts};
-  }
-  // Learn repeated markup and its controls from the page. Profiles keep the
-  // resulting selectors as data; no origin-specific renderer is needed.
-  function inferCatalogView(source){
-    const mount=catalogListMount(source);if(!mount)return null;
-    const parents=mount.mounts.map(m=>m.parent),selectors=parents.map(uniqueSelector);
-    const listSelector=selectors.join(', ');
-    const first=mount.boxes[0];
-    const classes=[...first.classList].filter(c=>mount.boxes.every(el=>el.classList.contains(c)));
-    const rowSelector=selectors.map(selector=>selector+' > '+first.tagName.toLowerCase()+classes.map(c=>'.'+cssEscapeIdent(c)).join('')).join(', ');
-    let region=mount.parent;
-    while(region.parentElement&&!parents.every(parent=>region.contains(parent)))region=region.parentElement;
-    while(region.parentElement && region.parentElement!==document.body && !region.querySelector('h1'))region=region.parentElement;
-    const forms=[...region.querySelectorAll('form')].sort((a,b)=>b.querySelectorAll('select,input[name]').length-a.querySelectorAll('select,input[name]').length);
-    const form=forms[0];
-    const search=form?.querySelector('input[type="search"],input[name*="search" i],input[name="q"]');
-    const pager=detectPagination();
-    const next=selectorFirst(pager.selector);
-    const paging=next?.closest('ul,ol,[role="navigation"],nav');
-    const catalogView={listSelector,rowSelector,controlsSelector:form?uniqueSelector(form):null,
-      searchSelector:search?uniqueSelector(search):null,
-      submitSelector:form?uniqueSelector(form)+' [type="submit"]':null,
-      resetSelector:form?uniqueSelector(form)+' [type="reset"]':null,
-      paginationSelector:paging?uniqueSelector(paging):null,sortSelector:'[data-sort-by],[data-sort]',
-      filterBindings:[],styleKeepPatterns:['(?:^|,\\s*)[.#]select2']};
-    return {catalogView,pageSelector:uniqueSelector(region)};
-  }
-  function redactDebugUrl(raw){
-    try {
-      const u=new URL(raw,location.href);
-      const sensitive=/(token|auth|session|sid|secret|password|passwd|key|signature|sig|jwt|cookie|csrf|xsrf|oauth|code)/i;
-      for(const key of [...u.searchParams.keys()]) if(sensitive.test(key)) u.searchParams.set(key,"<redacted>");
-      u.hash="";
-      return u.href;
-    } catch { return String(raw||""); }
-  }
-  function debugControl(c){
-    const out={label:c.label,type:c.type,selector:c.selector,suggested:Boolean(c.suggested),hidden:Boolean(c.hidden)};
-    if(c.type==="checkbox"||c.type==="radio"||c.type==="pressed") out.checked=Boolean(c.checked);
-    else if(c.type==="select") {
-      out.value=c.value;
-      out.multiple=Boolean(c.multiple);
-      out.options=(c.options||[]);
-    } else if(c.value) out.value="<redacted-user-input>";
-    return out;
-  }
-  function debugSuggestion(c){
-    return {
-      id:c.id,
-      kind:c.kind,
-      label:c.label,
-      confidence:c.confidence,
-      itemCount:c.itemCount,
-      usableItemCount:c.usableItemCount??null,
-      uniqueTargetCount:c.uniqueTargetCount??null,
-      duplicateEntryCount:c.duplicateEntryCount??0,
-      duplicateUrlGroups:(c.duplicateUrlGroups||[]).map(g=>({url:g.url?redactDebugUrl(g.url):null,count:g.count,titles:g.titles||[]})),
-      duplicateTitleGroups:(c.duplicateTitleGroups||[]).map(g=>({title:g.title||"",count:g.count||0,entries:(g.entries||[]).map(x=>({title:x.title||"",secondaryTitle:x.secondaryTitle||null,url:x.url?redactDebugUrl(x.url):null}))})),
-      familyMatchCount:c.familyMatchCount??null,
-      structuralOnlyCount:c.structuralOnlyCount??0,
-      navigationSelector:c.navigationSelector||null,
-      itemUrlPatterns:c.itemUrlPatterns||[],
-      pageUrlPatterns:c.pageUrlPatterns||[],
-      termSelector:c.termSelector||null,
-      definitionSelector:c.definitionSelector||null,
-      rationale:c.rationale||null,
-      scopeSelector:c.scopeSelector||null,
-      metrics:c.metrics||null,
-      samples:(c.samples||[]).map(x=>typeof x==="string"?x:{title:x.title||"",secondaryTitle:x.secondaryTitle||null,url:redactDebugUrl(x.url)}),
-      targets:(c.targets||[]).map(x=>({title:x.title||"",secondaryTitle:x.secondaryTitle||null,url:redactDebugUrl(x.url)})),
-      detectedTargets:(c.detectedTargets||c.targets||[]).map(x=>({title:x.title||"",secondaryTitle:x.secondaryTitle||null,url:x.url?redactDebugUrl(x.url):null,sameOrigin:x.sameOrigin!==false,structuralOutlier:Boolean(x.structuralOutlier)})),
-      outliers:(c.outliers||[]).map(x=>({title:x.title||"",url:x.url?redactDebugUrl(x.url):null,sameOrigin:x.sameOrigin!==false}))
-    };
-  }
-  function buildDetectionDiagnostics(contentSelector,controls,pagination,suggestions){
-    const anchors=[...document.querySelectorAll("a[href]")];
-    const visibleAnchors=anchors.filter(visible);
-    const sameOriginAnchors=visibleAnchors.filter(a=>{try{return new URL(a.href,location.href).origin===location.origin;}catch{return false;}});
-    return {
-      reportVersion:3,
-      pageLanguage:document.documentElement.lang||null,
-      contentSelector,
-      viewport:{width:innerWidth,height:innerHeight,devicePixelRatio:devicePixelRatio||1},
-      documentStats:{
-        domElements:document.querySelectorAll("*").length,
-        anchors:anchors.length,
-        visibleAnchors:visibleAnchors.length,
-        visibleSameOriginAnchors:sameOriginAnchors.length,
-        headings:document.querySelectorAll("h1,h2,h3,h4,h5,h6").length,
-        navigationBlocks:document.querySelectorAll("nav,aside,[role='navigation']").length,
-        lists:document.querySelectorAll("ul,ol,dl").length,
-        tables:document.querySelectorAll("table").length,
-        forms:document.querySelectorAll("form").length,
-        glossaryTerms:document.querySelectorAll("dt").length,
-        glossaryDefinitions:document.querySelectorAll("dd").length,
-        images:document.querySelectorAll("img").length,
-        iframes:document.querySelectorAll("iframe").length
-      },
-      regionStats:{
-        mainAnchors:(selectorFirst(contentSelector)||document.body||document).querySelectorAll?.("a[href]").length||0,
-        headerAnchors:document.querySelectorAll("header a[href]").length,
-        footerAnchors:document.querySelectorAll("footer a[href]").length,
-        navigationAnchors:document.querySelectorAll("nav a[href],[role='navigation'] a[href]").length
-      },
-      pagination:{...pagination,nextUrl:pagination?.nextUrl?redactDebugUrl(pagination.nextUrl):null},
-      controls:controls.map(debugControl),
-      suggestions:suggestions.map(debugSuggestion),
-      anchorInventory:debugAnchorInventory(contentSelector),
-      linkFamilyInventory:debugLinkFamilyInventory(contentSelector),
-      privacy:{
-        pageBodyIncluded:false,
-        cookiesIncluded:false,
-        storageIncluded:false,
-        passwordValuesIncluded:false,
-        textInputValuesIncluded:false,
-        note:"URLs and visible link titles/selectors are included for detection debugging. Sensitive-looking URL parameters are redacted."
-      }
-    };
-  }
-  function detectPageStructure(){
-    const suggestions=[];
-    const contentSelector=detectContentSelector();
-    const gl=detectGlossaryCandidate(contentSelector); if(gl)suggestions.push(gl);
-    suggestions.push(...detectLinkFamilies(contentSelector),...detectNavigationCandidates(contentSelector));
-    if(!suggestions.length){
-      suggestions.push({kind:"section",label:"Section below this page",confidence:.45,itemCount:(selectorFirst(contentSelector)||document).querySelectorAll("a[href]").length,pageUrlPatterns:[],samples:[],scopeSelector:contentSelector,rationale:"No strong repeating list was detected; recursive section crawling is the safest fallback."});
-    }
-    const controls=detectControls(contentSelector), pagination=detectPagination();
-    const numberedSuggestions=suggestions.map((x,i)=>{
-      const view=x.kind==='catalog'?inferCatalogView({type:'catalog',discoveryMode:'configured',contentSelector,itemUrlPatterns:x.itemUrlPatterns||[],itemContainerSelector:x.metrics?.structuralContainerSelector}):null;
-      return {...x,...(view||{}),id:`candidate-${i+1}`};
-    });
-    numberedSuggestions.sort((a,b)=>Number(Boolean(b.catalogView))-Number(Boolean(a.catalogView))||b.confidence-a.confidence);
-    const diagnostics=buildDetectionDiagnostics(contentSelector,controls,pagination,numberedSuggestions);
-    return {ok:true,page:{title:document.title,url:location.href,origin:location.origin,path:location.pathname},contentSelector,controls,filterDefinitions:catalogFilterDefinitions(contentSelector),pagination,suggestions:numberedSuggestions,diagnostics};
-  }
-
   /* ---------------------------------------------------------------------
      Rich detail capture: turns a content page into sanitized, portable HTML
      plus structured metadata for local navigation, search and presentation.
@@ -1548,7 +786,7 @@
       root=source?.pageSelector?selectorFirst(source.pageSelector):pageDoc().body;
       if(!root)throw new Error('Page capture region not found: '+source.pageSelector);
     }
-    const clone=root.cloneNode(true);
+    const clone=detached(root);
     if(catalogControls){
       const originals=[...root.querySelectorAll('input,select')];
       [...clone.querySelectorAll('input,select')].forEach((el,i)=>{
@@ -1634,7 +872,7 @@
     let wrapped = clone;
     const page=root.ownerDocument||pageDoc();
     for (let parent = fragment?null:root.parentElement; parent && parent !== page.body && parent !== page.documentElement; parent = parent.parentElement) {
-      const shell = page.createElement(parent.tagName);
+      const shell = wrapped.ownerDocument.createElement(parent.tagName);
       for (const [key, value] of Object.entries(presentationAttributes(parent))) shell.setAttribute(key, value);
       shell.appendChild(wrapped); wrapped = shell;
     }
@@ -1741,13 +979,12 @@
     await prepareOfflineCapture();
     if(source?.detailExpandSelector)await clickAll(source.detailExpandSelector);
     const detail=detailOf(source);
-    if(!source.appExport){detail.styles=await collectPageStyles();detail.theme=collectPageTheme();}
     return {ok:true,detail};
   }
   function detailOf(source){
     const root=detailRoot(source);
     const {html,images,links}=sanitizeArticle(root,source);
-    const saved=document.createElement('div');saved.innerHTML=html;
+    const saved=inert().createElement('div');saved.innerHTML=html;
     const headings=[...saved.querySelectorAll("h2,h3,h4")].map(h=>({level:Number(h.tagName[1]),text:compactCatalogText(h)})).filter(h=>h.text);
     const plain=String(saved.textContent||"").replace(/\s+/g," ").trim();
     return {
@@ -1759,40 +996,6 @@
       text:plain.slice(0,120000),
       characterCount:plain.length
     };
-  }
-
-  function extractDetailLayout(source){
-    checkAvailability(source);
-    const root=detailRoot(source),rootSelector=uniqueSelector(root);
-    const captured=sanitizeArticle(root,{...source,captureMode:'page'});
-    const template=document.createElement('template');template.innerHTML=captured.html;
-    const content=template.content.querySelector(rootSelector);
-    const title=template.content.querySelector('h1');
-    if(!content||!title||content.contains(title))return {ok:false,error:'No separate article layout found'};
-    const kept=new Set([content,title]);const images=[];
-    // Retain an outside illustration only when it is also present inside the
-    // article. Its source can then be recovered from each saved article; never
-    // copy the sample page's picture to unrelated entries.
-    for(const original of content.querySelectorAll('img[data-lwl-src]')){
-      const selector='img'+[...original.classList].map(c=>'.'+cssEscapeIdent(c)).join('');
-      if(content.querySelectorAll(selector).length!==1)continue;
-      for(const image of template.content.querySelectorAll('img[data-lwl-src]')){
-        if(content.contains(image)||image.getAttribute('data-lwl-src')!==original.getAttribute('data-lwl-src'))continue;
-        const id=String(images.length);images.push({id,selector});
-        image.setAttribute('data-lwl-layout-image',id);image.removeAttribute('data-lwl-src');image.removeAttribute('alt');image.removeAttribute('title');kept.add(image);
-      }
-    }
-    content.replaceChildren();content.setAttribute('data-lwl-layout-content','');
-    title.replaceChildren();title.setAttribute('data-lwl-layout-title','');
-    const ancestors=new Set();for(const el of kept)for(let p=el.parentElement;p;p=p.parentElement)ancestors.add(p);
-    for(const el of [...template.content.querySelectorAll('*')].reverse()){
-      if(!kept.has(el)&&!ancestors.has(el)){el.remove();continue;}
-      for(const child of [...el.childNodes])if(child.nodeType!==1)child.remove();
-      // Structural shells retain layout attributes, never sample links,
-      // account data or sample-specific inline backgrounds.
-      for(const attr of [...el.attributes])if(!/^(id|class|role|dir|lang|data-lwl-layout-(content|title|image))$/.test(attr.name))el.removeAttribute(attr.name);
-    }
-    return {ok:true,layout:{version:1,html:template.innerHTML,images}};
   }
 
   async function clickAll(selector,limit=40){
@@ -1817,9 +1020,14 @@
   /* Reads a page fetched without a tab, as the tab would for an export: the
      site's HTML as served, parsed, never run. Nothing waits for scripts,
      pictures or scrolling — what is read comes as served. */
+  // The site's inline handlers come out before parsing: the extension's own
+  // policy would otherwise report each one, though none would ever run.
+  const tag=/<[a-zA-Z][^\s\/>]*(?:\s+[^\s\/>"'=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*\/?>/g;
+  const handler=/\s+on[a-zA-Z-]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?(?=[\s\/>])/g;
+  const withoutHandlers=html=>String(html||'').replace(tag,t=>t.replace(handler,''));
   function read(html,url,message){
     const source={...message.source,appExport:true};
-    reading={doc:new DOMParser().parseFromString(html,'text/html'),url};
+    reading={doc:new DOMParser().parseFromString(withoutHandlers(html),'text/html'),url};
     try{
       if(message.type==='EXTRACT_DETAIL'){
         const detailSource={...source,pageSelector:source.detailPageSelector||source.pageSelector};
@@ -1833,68 +1041,31 @@
 
   // The extension's offscreen document uses the same sanitizer for declared
   // HTML preview endpoints. It never executes the downloaded site's scripts.
-  globalThis.LWLContentCapture=Object.freeze({sanitizeArticle,extractDetailMeta,read});
+  globalThis.LWLContentCapture=Object.freeze({read});
   if(location.protocol==='chrome-extension:')return;
   chrome.runtime.onMessage.addListener((msg,_sender,sendResponse)=>{
-    if(String(msg?.type||'').startsWith('LWL_GUIDED_'))return false;
     (async()=>{
       const source=msg?.source || {};
-      if(msg?.type==="APPLY_FILTERS") { await applyFilters(source.filters); return {ok:true}; }
-      if(msg?.type==="EXTRACT_CATALOG_PAGE") return await extractCatalogPage(source);
       if(msg?.type==="EXTRACT_DETAIL") return await extractDetailPage(source);
-      if(msg?.type==="EXTRACT_DETAIL_LAYOUT") return extractDetailLayout(source);
       if(msg?.type==="DISCOVER_SOURCE") {
-        const scanCtx=msg?.scanDebug||null;
-        await persistDiscoverLive(scanCtx,"handler:start");
-        const perfNow=()=>Number(performance.now().toFixed(2));
-        const started=perfNow();
-        const debug={
-          startedAt:new Date().toISOString(),
-          stages:[{stage:"handler:start",at:new Date().toISOString()}],
-          source:{type:source.type||null,discoveryMode:source.discoveryMode||null,contentSelector:source.contentSelector||null,filterCount:(source.filters||[]).length},
-          pageBefore:scanDebugPageStats(source),
-          filtersBefore:scanDebugFilterState(source.filters)
-        };
-        let t=perfNow();
-        await persistDiscoverLive(scanCtx,"applyFilters:start",{pageStats:debug.pageBefore,filters:debug.filtersBefore});
         await applyFilters(source.filters);
-        debug.applyFiltersMs=Number((perfNow()-t).toFixed(2));debug.stages.push({stage:"applyFilters:done",at:new Date().toISOString(),ms:debug.applyFiltersMs});
-        debug.pageAfterFilters=scanDebugPageStats(source);
-        debug.filtersAfter=scanDebugFilterState(source.filters);
-        await persistDiscoverLive(scanCtx,"applyFilters:done",{applyFiltersMs:debug.applyFiltersMs,pageStats:debug.pageAfterFilters,filters:debug.filtersAfter});
         if(source.providerId&&source.type==='collection')await prepareOfflineCapture();
         const auto = source.discoveryMode === "auto";
-        t=perfNow();
-        await persistDiscoverLive(scanCtx,"discovery:start",{auto});
         const items = auto ? autoDiscoverItems(source) : discoverLinks(source,"items");
-        debug.discoveryMs=Number((perfNow()-t).toFixed(2));debug.stages.push({stage:"discovery:done",at:new Date().toISOString(),ms:debug.discoveryMs,itemCount:(items||[]).length});
-        await persistDiscoverLive(scanCtx,"discovery:done",{auto,discoveryMs:debug.discoveryMs,itemCount:(items||[]).length});
-        t=perfNow();
-        await persistDiscoverLive(scanCtx,"nextLink:start",{itemCount:(items||[]).length});
         const nextUrl=autoNextLink(source.pagination);
-        debug.nextLinkMs=Number((perfNow()-t).toFixed(2));debug.stages.push({stage:"nextLink:done",at:new Date().toISOString(),ms:debug.nextLinkMs});
-        debug.itemCount=(items||[]).length;
-        debug.totalMs=Number((perfNow()-started).toFixed(2));
-        debug.finishedAt=new Date().toISOString();debug.stages.push({stage:"handler:done",at:debug.finishedAt,totalMs:debug.totalMs});
-        await persistDiscoverLive(scanCtx,"handler:done",{itemCount:debug.itemCount,nextUrl:nextUrl||null,totalMs:debug.totalMs});
-        return {ok:true,items,nextUrl,title:document.title,url:location.href,autoDetected:auto,_debug:debug};
+        return {ok:true,items,nextUrl,title:document.title,url:location.href,autoDetected:auto};
       }
       if(msg?.type==="DISCOVER_NAVIGATION") {
         await applyFilters(source.filters);
         return {ok:true,pages:discoverLinks(source,"pages"),title:document.title,url:location.href};
       }
-      if(msg?.type==="DISCOVER_SECTION_LINKS") return {ok:true,links:discoverLinks({...source,itemLinkSelector:source.navigationSelector||source.itemLinkSelector,itemUrlPatterns:source.pageUrlPatterns||source.itemUrlPatterns,itemExcludePatterns:source.pageExcludePatterns||source.itemExcludePatterns},"items")};
       if(msg?.type==="EXTRACT_PAGE") {
         checkAvailability(source);
         await prepareOfflineCapture();
         const result=pageOf(source);
-        if(!source.appExport){result.page.styles=await collectPageStyles();result.page.theme=collectPageTheme();}
         return result;
       }
-      if(msg?.type==="EXTRACT_PAGE_STYLES") return {ok:true,...(await collectCatalogStyles(msg.source?.catalogView)),theme:collectPageTheme()};
-      if(msg?.type==="PREPARE_OFFLINE_CAPTURE") return {ok:true,info:await prepareOfflineCapture()};
-      if(msg?.type==="DETECT_PAGE_STRUCTURE") return detectPageStructure();
-      return {ok:false,error:"Unknown Local Web Library message"};
+      return {ok:false,error:"Unknown DiceFox page message"};
     })().then(sendResponse).catch(e=>sendResponse({ok:false,error:String(e?.message||e)}));
     return true;
   });

@@ -3,7 +3,6 @@
   const PROFILE_LIST_KEY = "lwl_profiles_v2";
   const ACTIVE_KEY = "lwl_active_profile_v2";
   const SOURCE_TYPES = new Set(["collection","catalog","glossary","section"]);
-  function clone(x){ return JSON.parse(JSON.stringify(x)); }
   function sourceId(src, i=0){
     return String(src?.id || src?.name || `source-${i+1}`).toLowerCase().normalize("NFKD").replace(/[^a-z0-9_-]+/g,"-").replace(/^-+|-+$/g,"") || `source-${i+1}`;
   }
@@ -150,39 +149,6 @@
     if (migrated) await chrome.storage.local.set({[PROFILE_LIST_KEY]: all});
     return all;
   }
-  async function save(profile) {
-    const p = normalizeProfile(profile);
-    const all = await list();
-    const idx = all.findIndex(x=>x.id===p.id);
-    if (idx >= 0) all[idx]=p; else all.push(p);
-    await chrome.storage.local.set({[PROFILE_LIST_KEY]:all,[ACTIVE_KEY]:p.id});
-    return p;
-  }
-  // Called by the worker only, after resources, records and pending writes have
-  // been removed under the maintenance lock.
-  async function removeDefinition(id) {
-    const all=(await list()).filter(p=>p.id!==id);
-    const state=await chrome.storage.local.get(ACTIVE_KEY);
-    await chrome.storage.local.set({[PROFILE_LIST_KEY]:all,[ACTIVE_KEY]:state[ACTIVE_KEY]===id?(all[0]?.id||null):state[ACTIVE_KEY]});
-  }
-  async function remove(id) {
-    const result=await chrome.runtime.sendMessage({target:"background",type:"DELETE_PROFILE",profileId:id});
-    if(!result?.ok)throw new Error(result?.error||"Profile deletion failed");
-    return result;
-  }
-  async function active() {
-    const state=await chrome.storage.local.get(ACTIVE_KEY);
-    const all=await list();
-    return all.find(p=>p.id===state[ACTIVE_KEY]) || all[0] || null;
-  }
-  async function setActive(id){ await chrome.storage.local.set({[ACTIVE_KEY]:id}); }
-  function hostPattern(profile){ return `${new URL(profile.origin).origin}/*`; }
-  async function ensurePermission(profile) {
-    const origins=[hostPattern(profile)];
-    if (await chrome.permissions.contains({origins})) return true;
-    return await chrome.permissions.request({origins});
-  }
-  function exportBlob(profile){ return new Blob([JSON.stringify(normalizeProfile(profile),null,2)],{type:"application/json;charset=utf-8"}); }
   function resolveSources(profile,ids) {
     const byId=new Map((profile.sources||[]).map(s=>[s.id,s])),wanted=new Set(),visiting=new Set(),ordered=[];
     const visit=id=>{
@@ -200,5 +166,5 @@
     const content=resolved.filter(s=>s.type!=='glossary');
     return content.length&&content.every(s=>s.type==='collection')?content:resolved;
   }
-  globalThis.LWLProfiles=Object.freeze({PROFILE_LIST_KEY,ACTIVE_KEY,SOURCE_TYPES,normalizeProfile,normalizeSource,importedProfileOrigin,list,save,remove,removeDefinition,active,setActive,ensurePermission,hostPattern,exportBlob,clone,resolveSources,exportSources});
+  globalThis.LWLProfiles=Object.freeze({PROFILE_LIST_KEY,ACTIVE_KEY,SOURCE_TYPES,normalizeProfile,normalizeSource,list,resolveSources,exportSources});
 })();

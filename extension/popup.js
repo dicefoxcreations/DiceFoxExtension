@@ -138,8 +138,8 @@ $('start').onclick=async()=>{
  }catch(error){submitting=false;updateSelection();errorMessage(error);}
 };
 async function appStatus(){
- try{const connected=await DiceFoxAW.status();$('appStatus').textContent=connected==='connected'?'AnotherWorldbuilder found on this device.':connected==='outdated'?'Update AnotherWorldbuilder to 0.2.9 or later.':'Open AnotherWorldbuilder and enable Options → Browser to export.';}
- catch{$('appStatus').textContent='Open AnotherWorldbuilder and enable Options → Browser to export.';}
+ try{const connected=await DiceFoxAW.status();$('appStatus').textContent=connected==='connected'?'AnotherWorldbuilder found on this device.':connected==='outdated'?'Update AnotherWorldbuilder to its latest version.':'Open AnotherWorldbuilder and turn on Options → External access → Allow the browser extension to export.';}
+ catch{$('appStatus').textContent='Open AnotherWorldbuilder and turn on Options → External access → Allow the browser extension to export.';}
 }
 chrome.runtime.onMessage?.addListener(msg=>{
  if(msg?.target!=='selection'||msg.type!=='REFRESH')return;
